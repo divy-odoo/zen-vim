@@ -112,8 +112,20 @@ export function setupTree() {
         tab.querySelector(".tab-content").prepend(btn);
     }
 
+    // The tab "New Tab Below" is being opened from, while that tab is opening.
+    let adjacentTab = null;
+
     function onNewTabOpen(e) {
         const newTab = e.target;
+        newTab.addEventListener("dragstart", onDragStart);
+        if (adjacentTab) {
+            // Firefox already placed the tab and it has no opener. Match the
+            // deeper neighbour so that the tab doesn't take over the children
+            // that follow it.
+            const depth = Math.max(getDepth(adjacentTab), getDepth(newTab.nextElementSibling));
+            setDepth(newTab, depth);
+            return;
+        }
         const parent = newTab.openerTab;
         if (!parent || parent.pinned) return;
         const tabs = gBrowser.tabs.filter((t) => t !== newTab);
@@ -126,7 +138,6 @@ export function setupTree() {
         const parentLevel = getDepth(parent);
         setDepth(newTab, parentLevel + 1);
         makeTabFoldable(parent);
-        e.target.addEventListener("dragstart", onDragStart);
     }
 
     function onTabMove(e) {
@@ -264,6 +275,17 @@ export function setupTree() {
     gBrowser.tabContainer.addEventListener("TabMove", onTabMove);
     window.addEventListener("TabClose", onTabClose, true);
     gBrowser.tabContainer.addEventListener("SSTabRestoring", onTabRestored);
+
+    const origAddAdjacentNewTab = gBrowser.addAdjacentNewTab;
+    gBrowser.addAdjacentNewTab = function (tab) {
+        adjacentTab = tab;
+        try {
+            // Dispatches TabOpen synchronously.
+            return origAddAdjacentNewTab.call(this, tab);
+        } finally {
+            adjacentTab = null;
+        }
+    };
 
     // Split handlers
     const origSplitTabs = gZenViewSplitter.splitTabs;
