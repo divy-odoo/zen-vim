@@ -91,6 +91,9 @@ In tab browsing mode:
 By default, the normal click to close a tab doesn't close its children.
 To close children as well - hold Shift while closing the tab.
 
+To organize the tree with the mouse, drag a tab up or down to move it and sideways to change its level:
+right nests it under the tab above, left moves it out. The line shows where it will land, and nested tabs come along.
+
 Available commands in the palette:
 
 | Command                | Description                               | Shortcut   |

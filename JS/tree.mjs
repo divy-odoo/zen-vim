@@ -55,6 +55,95 @@ function updateTab(tab) {
     }
 }
 
+/** The element holding the tab's place in the tree: its split group, or the tab itself. */
+function getTreeItem(tab) {
+    return tab.closest("tab-group") ?? tab;
+}
+
+function isTreeItem(el) {
+    return (gBrowser.isTab(el) && el.visible) || gBrowser.isTabGroup(el);
+}
+
+/** The item followed by all of its descendants. */
+function getSubtree(item) {
+    const subtree = [item];
+    let next = item.nextElementSibling;
+    while (next && getDepth(next) > getDepth(item)) {
+        subtree.push(next);
+        next = next.nextElementSibling;
+    }
+    return subtree;
+}
+
+function getDraggedTab(event) {
+    const dt = event.dataTransfer;
+    if (!dt.mozItemCount || dt.mozTypesAt(0)[0] !== TAB_DROP_TYPE) return null;
+    return dt.mozGetDataAt(TAB_DROP_TYPE, 0);
+}
+
+// Matches --tree-step in userChrome.css, the indentation of one level.
+function getTreeStep() {
+    const style = getComputedStyle(document.documentElement);
+    return parseFloat(style.getPropertyValue("--tree-step"));
+}
+
+/**
+ * Finds the place in the tree a drag points at. The height of the pointer picks
+ * the gap between two tabs, and dragging sideways picks the depth, within what
+ * the gap allows: at most a child of the tab above, and never shallower than
+ * the tab below, which would otherwise end up nested under the dragged tab.
+ *
+ * Returns null when the drop doesn't land among the tabs of the tree.
+ */
+function getTreeDrop(event, draggedTab) {
+    const dragData = draggedTab?._dragData;
+    if (!dragData || draggedTab.ownerDocument !== document) return null;
+    // Zen pins the tabs dropped on these, whatever the drop element is.
+    if (
+        event.target.closest(
+            ".zen-current-workspace-indicator, .zen-workspace-pinned-tabs-section, .zen-essentials-container",
+        )
+    ) {
+        return null;
+    }
+    const { tabsContainer } = gZenWorkspaces.activeWorkspaceElement;
+    const items = [...tabsContainer.children].filter(isTreeItem);
+    let { dropElement, dropBefore } = dragData;
+    // Folded tabs have no box, which throws off the drop element Zen finds, so
+    // only rely on it when the pointer is not on a tab.
+    const hovered = items.find((item) => item.contains(event.target));
+    if (hovered) {
+        const { tabDragAndDrop } = gBrowser.tabContainer;
+        dropElement = hovered;
+        dropBefore = tabDragAndDrop._dropsBefore(event, hovered.getBoundingClientRect());
+    }
+    const targetIndex = dropElement ? items.indexOf(getTreeItem(dropElement)) : -1;
+    if (targetIndex === -1) return null;
+
+    const subtrees = [];
+    const moving = new Set();
+    for (const tab of dragData.movingTabs) {
+        const item = getTreeItem(tab);
+        if (!isTreeItem(item) || item.isZenFolder) return null;
+        if (moving.has(item)) continue;
+        const subtree = getSubtree(item);
+        subtrees.push(subtree);
+        subtree.forEach((el) => moving.add(el));
+    }
+
+    const canBeNeighbour = (el) => !moving.has(el) && !el.classList.contains("folded-hidden");
+    const gap = targetIndex + (dropBefore ? 0 : 1);
+    const prev = items.slice(0, gap).findLast(canBeNeighbour);
+    const next = items.slice(gap).find(canBeNeighbour);
+    const levels = Math.round((event.screenX - dragData.screenX) / getTreeStep());
+    const wanted = getDepth(draggedTab) + (RTL_UI ? -levels : levels);
+    const maxDepth = prev ? getDepth(prev) + 1 : 0;
+    const depth = Math.max(getDepth(next), Math.min(wanted, maxDepth));
+    // Without a tab below, the drop goes after the last tab, even a folded one.
+    const last = items.findLast((el) => !moving.has(el));
+    return { subtrees, prev, next, last, depth };
+}
+
 function waitForTabRemoval(tab, timeout = 2000) {
     return new Promise((resolve) => {
         if (!tab.isConnected) return resolve();
@@ -117,7 +206,6 @@ export function setupTree() {
 
     function onNewTabOpen(e) {
         const newTab = e.target;
-        newTab.addEventListener("dragstart", onDragStart);
         if (adjacentTab) {
             // Firefox already placed the tab and it has no opener. Match the
             // deeper neighbour so that the tab doesn't take over the children
@@ -155,6 +243,14 @@ export function setupTree() {
                 makeTabNotFoldable(prevParent);
             }
         }
+    }
+
+    function onTabPinned(e) {
+        // Pinned tabs are not part of the tree.
+        const tab = e.target;
+        delete tab.dataset.depthLevel;
+        tab.style.removeProperty("--depth-level");
+        SessionStore.deleteCustomTabValue(tab, DEPTH_KEY);
     }
 
     function onTabRestored(e) {
@@ -197,29 +293,86 @@ export function setupTree() {
         updateTab(prevTab);
     }
 
-    function onDragStart(e) {
-        const tab = e.currentTarget;
-        const tabDepth = getDepth(tab);
-        const prevTab = tab.previousElementSibling;
-        const prevTabDepth = getDepth(prevTab);
-        let nextTab = tab.nextElementSibling;
-        if (prevTab && prevTabDepth < getDepth(tab)) {
-            if (!nextTab || getDepth(nextTab) <= prevTabDepth) {
-                tab.addEventListener("dragend", () => {
-                    makeTabNotFoldable(prevTab);
-                });
-            }
+    function updateFoldable(container) {
+        for (const item of [...container.children].filter(isTreeItem)) {
+            if (getDepth(item.nextElementSibling) > getDepth(item)) makeTabFoldable(item);
+            else makeTabNotFoldable(item);
         }
-        tab.addEventListener("dragend", () => {
-            setDepth(tab, 0);
-            makeTabNotFoldable(tab);
-            while (nextTab && getDepth(nextTab) > tabDepth) {
-                nextTab.classList.remove("folded-hidden");
-                setDepth(nextTab, getDepth(nextTab) - 1);
-                nextTab = nextTab.nextElementSibling;
-            }
+    }
+
+    function showTreeDrop({ prev, next, depth }) {
+        const neighbour = prev ?? next;
+        if (!neighbour) return;
+        const separation = 4;
+        const indent = depth * getTreeStep();
+        const rect = neighbour.getBoundingClientRect();
+        dragAndDrop._placeDropIndicator({
+            left: rect.left + separation / 2 + (RTL_UI ? 0 : indent),
+            width: rect.width - separation - indent,
+            top: prev ? rect.bottom : rect.top,
         });
     }
+
+    const dragAndDrop = gBrowser.tabContainer.tabDragAndDrop;
+    // The dragged tabs with the tabs nested under them when the drag started.
+    let draggedSubtrees = [];
+
+    const origDragStart = dragAndDrop.handle_dragstart;
+    dragAndDrop.handle_dragstart = function (event) {
+        origDragStart.call(this, event);
+        const movingTabs = getDraggedTab(event)?._dragData?.movingTabs ?? [];
+        draggedSubtrees = movingTabs.map((tab) => getSubtree(getTreeItem(tab)));
+    };
+
+    const origDragOver = dragAndDrop.handle_dragover;
+    dragAndDrop.handle_dragover = function (event) {
+        origDragOver.call(this, event);
+        if (this._splitDropReady || this.getDropEffectForTabDrag(event) !== "move") return;
+        const drop = getTreeDrop(event, getDraggedTab(event));
+        if (drop) showTreeDrop(drop);
+    };
+
+    const origDrop = dragAndDrop.handle_drop;
+    dragAndDrop.handle_drop = function (event) {
+        const draggedTab = getDraggedTab(event);
+        const isTreeMove = !this._splitDropReady && event.dataTransfer.dropEffect !== "copy";
+        const drop = isTreeMove && getTreeDrop(event, draggedTab);
+        if (!drop) return origDrop.call(this, event);
+
+        const { subtrees, prev, next, last, depth } = drop;
+        const dragData = draggedTab._dragData;
+        dragData.movingTabs = subtrees.flat().map((item) => item.labelElement ?? item);
+        if (next ?? last) {
+            dragData.dropElement = next ?? last;
+            dragData.dropBefore = !!next;
+        }
+        origDrop.call(this, event);
+
+        for (const subtree of subtrees) {
+            const levels = depth - getDepth(subtree[0]);
+            for (const item of subtree) setDepth(item, getDepth(item) + levels);
+        }
+        if (prev?.classList.contains("folded") && depth > getDepth(prev)) toggleFold(prev);
+        updateFoldable(gZenWorkspaces.activeWorkspaceElement.tabsContainer);
+    };
+
+    const origDragEnd = dragAndDrop.handle_dragend;
+    dragAndDrop.handle_dragend = function (event) {
+        origDragEnd.call(this, event);
+        // A tab that got pinned or split elsewhere leaves its nested tabs behind.
+        for (const [tab, ...descendants] of draggedSubtrees) {
+            const item = getTreeItem(tab);
+            if (!descendants.length || !item.isConnected) continue;
+            if (item.nextElementSibling === descendants[0]) continue;
+            for (const descendant of descendants) {
+                descendant.classList.remove("folded-hidden");
+                setDepth(descendant, getDepth(descendant) - 1);
+            }
+            makeTabNotFoldable(item);
+            updateFoldable(descendants[0].parentElement);
+        }
+        draggedSubtrees = [];
+    };
 
     addKeyListener(
         "sidebar",
@@ -262,7 +415,6 @@ export function setupTree() {
             if (nextTab && getDepth(tab) < getDepth(nextTab)) {
                 makeTabFoldable(tab);
             }
-            tab.addEventListener("dragstart", onDragStart);
         }
     }, 100);
 
@@ -273,6 +425,7 @@ export function setupTree() {
     });
     gBrowser.tabContainer.addEventListener("TabOpen", onNewTabOpen);
     gBrowser.tabContainer.addEventListener("TabMove", onTabMove);
+    gBrowser.tabContainer.addEventListener("TabPinned", onTabPinned);
     window.addEventListener("TabClose", onTabClose, true);
     gBrowser.tabContainer.addEventListener("SSTabRestoring", onTabRestored);
 

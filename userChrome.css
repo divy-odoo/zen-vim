@@ -12,8 +12,12 @@
   outline-offset: -2px;
 }
 
-:is(.tabbrowser-tab, tab-group)[data-depth-level] {
+:root {
+    /* Indentation of one level. Drag and drop reads it too. */
     --tree-step: 24px;
+}
+
+:is(.tabbrowser-tab, tab-group)[data-depth-level] {
     --tree-line-x: calc(var(--tab-inline-padding, 8px) + 8px);
     --tree-line-color: color-mix(in srgb, currentColor 22%, transparent);
 

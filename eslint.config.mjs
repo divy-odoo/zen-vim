@@ -27,6 +27,8 @@ export default [
                 ScreenshotsUtils: "readonly",
                 SessionStore: "readonly",
                 Services: "readonly",
+                TAB_DROP_TYPE: "readonly",
+                RTL_UI: "readonly",
                 ChromeUtils: "readonly",
                 Components: "readonly",
                 Cc: "readonly",
